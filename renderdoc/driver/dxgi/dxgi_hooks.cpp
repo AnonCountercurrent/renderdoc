@@ -25,6 +25,7 @@
 
 #include "core/core.h"
 #include "hooks/hooks.h"
+#include "os/os_specific.h"
 #include "dxgi_wrapped.h"
 
 typedef HRESULT(WINAPI *PFN_CREATE_DXGI_FACTORY)(REFIID, void **);
@@ -256,6 +257,17 @@ public:
     CreateDXGIFactory2.Register("dxgi.dll", "CreateDXGIFactory2", CreateDXGIFactory2_hook);
     GetDebugInterface.Register("dxgi.dll", "DXGIGetDebugInterface", DXGIGetDebugInterface_hook);
     GetDebugInterface1.Register("dxgi.dll", "DXGIGetDebugInterface1", DXGIGetDebugInterface1_hook);
+
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+    {
+      LibraryHooks::RegisterLibraryHook("sl.interposer.dll", NULL);
+      StreamlineCreateDXGIFactory.Register("sl.interposer.dll", "CreateDXGIFactory",
+                                           StreamlineCreateDXGIFactory_hook);
+      StreamlineCreateDXGIFactory1.Register("sl.interposer.dll", "CreateDXGIFactory1",
+                                            StreamlineCreateDXGIFactory1_hook);
+      StreamlineCreateDXGIFactory2.Register("sl.interposer.dll", "CreateDXGIFactory2",
+                                            StreamlineCreateDXGIFactory2_hook);
+    }
   }
 
 private:
@@ -267,6 +279,9 @@ private:
   HookedFunction<PFN_CREATE_DXGI_FACTORY> CreateDXGIFactory;
   HookedFunction<PFN_CREATE_DXGI_FACTORY> CreateDXGIFactory1;
   HookedFunction<PFN_CREATE_DXGI_FACTORY2> CreateDXGIFactory2;
+  HookedFunction<PFN_CREATE_DXGI_FACTORY> StreamlineCreateDXGIFactory;
+  HookedFunction<PFN_CREATE_DXGI_FACTORY> StreamlineCreateDXGIFactory1;
+  HookedFunction<PFN_CREATE_DXGI_FACTORY2> StreamlineCreateDXGIFactory2;
   HookedFunction<PFN_GET_DEBUG_INTERFACE> GetDebugInterface;
   HookedFunction<PFN_GET_DEBUG_INTERFACE1> GetDebugInterface1;
 
@@ -302,6 +317,66 @@ private:
 
     if(SUCCEEDED(ret))
       RefCountDXGIObject::HandleWrap("CreateDXGIFactory2", riid, ppFactory);
+
+    return ret;
+  }
+
+  static HRESULT WINAPI StreamlineCreateDXGIFactory_hook(REFIID riid, void **ppFactory)
+  {
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+    {
+      RDCLOG("Streamline native-route experiment: CreateDXGIFactory");
+      if(!dxgihooks.CreateDXGIFactory())
+        return E_UNEXPECTED;
+      return CreateDXGIFactory_hook(riid, ppFactory);
+    }
+
+    if(ppFactory)
+      *ppFactory = NULL;
+    HRESULT ret = dxgihooks.StreamlineCreateDXGIFactory()(riid, ppFactory);
+
+    if(SUCCEEDED(ret))
+      RefCountDXGIObject::HandleWrap("StreamlineCreateDXGIFactory", riid, ppFactory);
+
+    return ret;
+  }
+
+  static HRESULT WINAPI StreamlineCreateDXGIFactory1_hook(REFIID riid, void **ppFactory)
+  {
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+    {
+      RDCLOG("Streamline native-route experiment: CreateDXGIFactory1");
+      if(!dxgihooks.CreateDXGIFactory1())
+        return E_UNEXPECTED;
+      return CreateDXGIFactory1_hook(riid, ppFactory);
+    }
+
+    if(ppFactory)
+      *ppFactory = NULL;
+    HRESULT ret = dxgihooks.StreamlineCreateDXGIFactory1()(riid, ppFactory);
+
+    if(SUCCEEDED(ret))
+      RefCountDXGIObject::HandleWrap("StreamlineCreateDXGIFactory1", riid, ppFactory);
+
+    return ret;
+  }
+
+  static HRESULT WINAPI StreamlineCreateDXGIFactory2_hook(UINT Flags, REFIID riid, void **ppFactory)
+  {
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+    {
+      RDCLOG("Streamline native-route experiment: CreateDXGIFactory2");
+      if(!dxgihooks.CreateDXGIFactory2())
+        return E_UNEXPECTED;
+      return CreateDXGIFactory2_hook(Flags, riid, ppFactory);
+    }
+
+    if(ppFactory)
+      *ppFactory = NULL;
+    HRESULT ret = dxgihooks.StreamlineCreateDXGIFactory2()(Flags, riid, ppFactory);
+
+    if(SUCCEEDED(ret))
+      RefCountDXGIObject::HandleWrap("StreamlineCreateDXGIFactory2", riid, ppFactory);
 
     return ret;
   }

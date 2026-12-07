@@ -25,6 +25,7 @@
 #include "d3d12_hooks.h"
 #include "driver/dxgi/dxgi_wrapped.h"
 #include "hooks/hooks.h"
+#include "os/os_specific.h"
 #include "serialise/serialiser.h"
 #include "d3d12_command_queue.h"
 #include "d3d12_device.h"
@@ -442,6 +443,8 @@ public:
                                                  D3D_FEATURE_LEVEL FeatureLevel, REFIID riid,
                                                  _COM_Outptr_opt_ void **ppvDevice)
   {
+    RDCDEBUG("ID3D12DeviceFactory::CreateDevice intercepted, IID %s", ToStr(riid).c_str());
+
     if(RenderDoc::Inst().GetCaptureOptions().apiValidation)
     {
       D3D12DevConfiguration tmpConfig = {};
@@ -524,8 +527,10 @@ public:
   //////////////////////////////
   // Implement ID3D12SDKConfiguration1
   virtual HRESULT STDMETHODCALLTYPE CreateDeviceFactory(UINT SDKVersion, _In_ LPCSTR SDKPath,
-                                                        REFIID riid, _COM_Outptr_ void **ppvFactory)
+                                                       REFIID riid, _COM_Outptr_ void **ppvFactory)
   {
+    RDCDEBUG("ID3D12SDKConfiguration1::CreateDeviceFactory intercepted, SDK %u", SDKVersion);
+
     if(riid != __uuidof(ID3D12DeviceFactory))
     {
       RDCERR("Unexpected uuid to CreateDeviceFactory: %s", ToStr(riid).c_str());
@@ -572,6 +577,16 @@ public:
                                         D3D12EnableExperimentalFeatures_hook);
     GetD3D11On12On7.Register("d3d11on12.dll", "GetD3D11On12On7Interface",
                              GetD3D11On12On7Interface_hook);
+
+    // Keep the native-route experiment opt-in; it bypasses Streamline proxy creation.
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+    {
+      LibraryHooks::RegisterLibraryHook("sl.interposer.dll", NULL);
+      StreamlineCreateDevice.Register("sl.interposer.dll", "D3D12CreateDevice",
+                                      StreamlineD3D12CreateDevice_hook);
+      StreamlineGetInterface.Register("sl.interposer.dll", "D3D12GetInterface",
+                                      StreamlineD3D12GetInterface_hook);
+    }
 
     m_RecurseSlot = Threading::AllocateTLSSlot();
     Threading::SetTLSValue(m_RecurseSlot, NULL);
@@ -687,6 +702,8 @@ private:
   HookedFunction<PFN_D3D12_GET_DEBUG_INTERFACE> GetDebugInterface;
   HookedFunction<PFN_D3D12_GET_INTERFACE> GetInterface;
   HookedFunction<PFN_D3D12_CREATE_DEVICE> CreateDevice;
+  HookedFunction<PFN_D3D12_CREATE_DEVICE> StreamlineCreateDevice;
+  HookedFunction<PFN_D3D12_GET_INTERFACE> StreamlineGetInterface;
   HookedFunction<PFN_D3D12_ENABLE_EXPERIMENTAL_FEATURES> EnableExperimentalFeatures;
   HookedFunction<PFNGetD3D11On12On7Interface> GetD3D11On12On7;
 
@@ -716,7 +733,11 @@ private:
     // if we're already inside a wrapped create i.e. this function, then DON'T do anything
     // special. Just grab the trampolined function and call it.
     if(CheckRecurse())
+    {
+      RDCDEBUG("Bypassing D3D12 device wrapping for recursive creation, IID %s",
+               ToStr(riid).c_str());
       return real(pAdapter, MinimumFeatureLevel, riid, ppDevice);
+    }
 
     if(riid != __uuidof(ID3D12Device) && riid != __uuidof(ID3D12Device1) &&
        riid != __uuidof(ID3D12Device2) && riid != __uuidof(ID3D12Device3) &&
@@ -731,7 +752,8 @@ private:
       return E_NOINTERFACE;
     }
 
-    RDCDEBUG("Call to Create_Internal Feature Level %x", MinimumFeatureLevel, ToStr(riid).c_str());
+    RDCDEBUG("Call to Create_Internal Feature Level %x, IID %s, output %p", MinimumFeatureLevel,
+             ToStr(riid).c_str(), ppDevice);
 
     // we should no longer go through here in the replay application
     RDCASSERT(!RenderDoc::Inst().IsReplayApp());
@@ -896,6 +918,8 @@ private:
                                                D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid,
                                                void **ppDevice)
   {
+    RDCDEBUG("D3D12CreateDevice intercepted, IID %s", ToStr(riid).c_str());
+
     PFN_D3D12_CREATE_DEVICE createFunc = d3d12hooks.CreateDevice();
 
     if(!createFunc)
@@ -943,6 +967,21 @@ private:
     return E_NOINTERFACE;
   }
 
+  static HRESULT WINAPI StreamlineD3D12CreateDevice_hook(IUnknown *pAdapter,
+                                                        D3D_FEATURE_LEVEL MinimumFeatureLevel,
+                                                        REFIID riid, void **ppDevice)
+  {
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+    {
+      RDCLOG("Streamline native-route experiment: D3D12CreateDevice");
+      return D3D12CreateDevice_hook(pAdapter, MinimumFeatureLevel, riid, ppDevice);
+    }
+
+    RDCDEBUG("Streamline D3D12CreateDevice intercepted, IID %s", ToStr(riid).c_str());
+    return d3d12hooks.Create_Internal(d3d12hooks.StreamlineCreateDevice(), NULL, pAdapter,
+                                      MinimumFeatureLevel, riid, ppDevice);
+  }
+
   static HRESULT WINAPI GetD3D11On12On7Interface_hook(ID3D11On12On7 **ppIface)
   {
     ID3D11On12On7 *real = NULL;
@@ -978,6 +1017,23 @@ private:
 
   static HRESULT WINAPI D3D12GetInterface_hook(REFCLSID rclsid, REFIID riid, void **ppvDebug)
   {
+    return GetInterface_Internal(d3d12hooks.GetInterface(), rclsid, riid, ppvDebug);
+  }
+
+  static HRESULT WINAPI StreamlineD3D12GetInterface_hook(REFCLSID rclsid, REFIID riid, void **ppvDebug)
+  {
+    if(Process::GetEnvVariable("RENDERDOC_RE9_NATIVE_STREAMLINE") == "1")
+      return D3D12GetInterface_hook(rclsid, riid, ppvDebug);
+
+    return GetInterface_Internal(d3d12hooks.StreamlineGetInterface(), rclsid, riid, ppvDebug);
+  }
+
+  static HRESULT GetInterface_Internal(PFN_D3D12_GET_INTERFACE getInterface, REFCLSID rclsid,
+                                       REFIID riid, void **ppvDebug)
+  {
+    RDCDEBUG("D3D12GetInterface intercepted, CLSID %s, IID %s", ToStr(rclsid).c_str(),
+             ToStr(riid).c_str());
+
     if(riid == CLSID_D3D12StateObjectFactory)
     {
       RDCLOG("Deliberately reporting no support for state object factories");
@@ -985,7 +1041,7 @@ private:
     }
 
     IUnknown *realUnk = NULL;
-    HRESULT real = d3d12hooks.GetInterface()(rclsid, riid, (void **)&realUnk);
+    HRESULT real = getInterface(rclsid, riid, (void **)&realUnk);
 
     HRESULT hr = GetWrappedInterface(realUnk, riid, ppvDebug);
 
