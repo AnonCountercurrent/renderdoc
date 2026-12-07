@@ -1,0 +1,9 @@
+*.rdc
+*.png
+*.jpg
+*.json
+*.obj
+*.exe
+*.pdb
+*.ilk
+__pycache__/
