@@ -49,7 +49,8 @@ bool WrappedID3D12Device::Serialise_CreateResource(
   }
 
   // if we're creating a committed resource (only place where heap properties is set)
-  if(props.Type == D3D12_HEAP_TYPE_UPLOAD && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+  if((props.Type == D3D12_HEAP_TYPE_UPLOAD || props.Type == D3D12_HEAP_TYPE_GPU_UPLOAD) &&
+     desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
   {
     // place large resources in local memory so that initial contents and maps can
     // be cached and copied on the GPU instead of memcpy'd from the CPU every time.

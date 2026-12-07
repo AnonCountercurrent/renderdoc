@@ -24,6 +24,7 @@
 
 #include "d3d12_command_queue.h"
 #include "core/settings.h"
+#include "os/os_specific.h"
 #include "d3d12_command_list.h"
 #include "d3d12_replay.h"
 #include "d3d12_resources.h"
@@ -1104,6 +1105,50 @@ void WrappedID3D12CommandQueue::ExecuteCommandListsInternal(UINT NumCommandLists
         }
 
         res->UnlockMaps();
+      }
+
+      if(Process::GetEnvVariable("RENDERDOC_RE9_SUBMIT_GPU_UPLOAD_SNAPSHOT") == "1")
+      {
+        // Diagnose writes that escape persistent-map tracking by sampling referenced GPU uploads.
+        for(ResourceId id : refdIDs)
+        {
+          D3D12ResourceRecord *record = GetResourceManager()->GetResourceRecord(id);
+          if(record == NULL || record->type != Resource_Resource)
+            continue;
+
+          WrappedID3D12Resource *res =
+              (WrappedID3D12Resource *)GetResourceManager()->GetResource(id);
+          if(res == NULL || res->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            continue;
+
+          D3D12_HEAP_PROPERTIES heapProps = {};
+          if(FAILED(res->GetHeapProperties(&heapProps, NULL)) ||
+             heapProps.Type != D3D12_HEAP_TYPE_GPU_UPLOAD)
+            continue;
+
+          res->LockMaps();
+          if(res->GetMap(0) == NULL)
+          {
+            QueueReadbackData &readback = m_pDevice->GetQueueReadbackData();
+            SCOPED_LOCK(readback.lock);
+            size_t size = (size_t)res->GetDesc().Width;
+            readback.Resize(size);
+            readback.list->Reset(readback.alloc, NULL);
+            Unwrap(readback.list)
+                ->CopyBufferRegion(readback.unwrappedReadbackBuf, 0, res->GetReal(), 0, size);
+            readback.list->Close();
+            ID3D12CommandList *list = Unwrap(readback.list);
+            readback.unwrappedQueue->ExecuteCommandLists(1, &list);
+            m_pDevice->QueueWaitForIdle(readback.unwrappedQueue, Unwrap(readback.fence));
+
+            D3D12_RANGE range = {0, size};
+            m_pDevice->MapDataWrite(res, 0, readback.readbackMapped, range, false);
+            GetResourceManager()->MarkDirtyResource(id);
+            RDCLOG("RE9 submission snapshot of unmapped GPU_UPLOAD %s: %llu bytes",
+                   ToStr(id).c_str(), (uint64_t)size);
+          }
+          res->UnlockMaps();
+        }
       }
 
       std::unordered_set<ResourceId> sparsePageHeaps;
