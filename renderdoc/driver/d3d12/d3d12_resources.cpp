@@ -371,17 +371,13 @@ size_t WrappedID3D12Resource::DeleteOverlappingAccStructsInRangeAtOffset(D3D12Bu
 HRESULT STDMETHODCALLTYPE WrappedID3D12Resource::Map(UINT Subresource,
                                                      const D3D12_RANGE *pReadRange, void **ppData)
 {
-  // don't care about maps without returned pointers - we'll just intercept the WriteToSubresource
-  // calls
-  if(ppData == NULL)
-    return m_pReal->Map(Subresource, pReadRange, ppData);
-
   void *mapPtr = NULL;
 
   // pass a NULL range as we might want to read from the whole range
-  HRESULT hr = m_pReal->Map(Subresource, NULL, &mapPtr);
+  HRESULT hr = m_pReal->Map(Subresource, ppData ? NULL : pReadRange, ppData ? &mapPtr : NULL);
 
-  *ppData = mapPtr;
+  if(ppData)
+    *ppData = mapPtr;
 
   if(SUCCEEDED(hr) && GetResourceRecord())
   {
@@ -389,12 +385,24 @@ HRESULT STDMETHODCALLTYPE WrappedID3D12Resource::Map(UINT Subresource,
 
     D3D12ResourceRecord::MapData *map = GetResourceRecord()->m_Maps;
 
-    map[Subresource].realPtr = (byte *)mapPtr;
+    bool firstPointer = map[Subresource].realPtr == NULL && mapPtr != NULL;
+    if(mapPtr)
+      map[Subresource].realPtr = (byte *)mapPtr;
+
+    // Pointerless maps still contribute to the native mapping lifetime.
     map[Subresource].refcount++;
 
-    // on the first map, register this so we can flush any updates in case it's left persistent
-    if(map[Subresource].refcount == 1)
+    // Register when a CPU pointer first becomes available, including after pointerless maps.
+    if(firstPointer)
       m_pDevice->Map(this, Subresource);
+
+    if(ppData == NULL && map[Subresource].realPtr != NULL)
+    {
+      static int32_t reportedNestedMaps = 0;
+      if(Atomic::Inc32(&reportedNestedMaps) <= 16)
+        RDCLOG("Nested pointerless Map retains CPU mapping for %s (refs %u)",
+               ToStr(GetResourceID()).c_str(), map[Subresource].refcount);
+    }
   }
 
   return hr;
@@ -409,14 +417,15 @@ void STDMETHODCALLTYPE WrappedID3D12Resource::Unmap(UINT Subresource, const D3D1
     {
       SCOPED_LOCK(GetResourceRecord()->m_MapLock);
 
-      // may not have a ref at all if e.g. no pointer was requested
+      // Only the final matching Unmap releases the tracked CPU pointer.
       if(map[Subresource].refcount >= 1)
       {
         map[Subresource].refcount--;
 
         if(map[Subresource].refcount == 0)
         {
-          m_pDevice->Unmap(this, Subresource, map[Subresource].realPtr, pWrittenRange);
+          if(map[Subresource].realPtr)
+            m_pDevice->Unmap(this, Subresource, map[Subresource].realPtr, pWrittenRange);
 
           FreeAlignedBuffer(map[Subresource].shadowPtr);
           map[Subresource].realPtr = NULL;

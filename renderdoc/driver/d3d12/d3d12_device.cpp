@@ -1098,6 +1098,12 @@ HRESULT WrappedID3D12Device::QueryInterface(REFIID riid, void **ppvObject)
     AddRef();
     return S_OK;
   }
+  else if(riid == __uuidof(ID3D12Object))
+  {
+    *ppvObject = (ID3D12Object *)(ID3D12Device *)this;
+    AddRef();
+    return S_OK;
+  }
   else if(riid == __uuidof(IDXGIDevice))
   {
     hr = m_pDevice->QueryInterface(riid, ppvObject);
