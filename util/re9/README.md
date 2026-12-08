@@ -43,8 +43,29 @@ Navigate to Bonus Content > Game Models > Grace > View. Wait for loading, then
 press F12. `Enter` toggles the model-viewer help overlay. The log should identify a
 real D3D12 frame capturer, not merely show that a DLL was injected.
 
+`renderdoccmd capture` without `--wait-for-exit` returns the target-control
+identifier on a successful launch, not a conventional zero exit code. In this
+source version, identifiers 38920 through 38927 are successful target ports.
+
+## Direct Replay
+
+Open the original RDC with the matching source-built `qrenderdoc`. Recorded
+forward queue waits are now resolved in the in-memory replay stream; there is
+no mandatory offline finalization step for the tested captures.
+
+Run the targeted scheduler tests with:
+
+```powershell
+& "$build\renderdoccmd.exe" test unit '[d3d12][queue]'
+```
+
+The source capture is not rewritten. Unresolvable dependency cycles produce
+an explicit replay error. The limitations around external producers, memory
+versions, and CPU fence signals still apply; see the branch overview.
+
 ## Offline Fence-Dependency Experiment
 
+This is now an optional diagnostic control, not the normal opening workflow.
 Create a **new, empty output directory**. Once the capture finishes writing:
 
 ```powershell
@@ -78,8 +99,8 @@ Check the limitations in the branch overview before interpreting a result.
 Create a separate output directory for verification:
 
 ```powershell
-$ordered = "$captures\ordering_run\grace_fence_ordered_experiment.rdc"
-$env:RE9_VERIFY_INPUTS = ConvertTo-Json -Compress -InputObject @($ordered)
+$inputCapture = "$captures\grace_frameNUMBER.rdc"
+$env:RE9_VERIFY_INPUTS = ConvertTo-Json -Compress -InputObject @($inputCapture)
 $env:RE9_VERIFY_OUTPUT = "$captures\verification_run"
 $env:RE9_VERIFY_API_VALIDATION = '1'
 & "$build\qrenderdoc.exe" --python "$tools\verify_capture.py"
