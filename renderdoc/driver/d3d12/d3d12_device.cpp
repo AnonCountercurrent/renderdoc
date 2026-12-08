@@ -63,6 +63,11 @@ WRAPPED_POOL_INST(WrappedID3D12Device);
 Threading::CriticalSection WrappedID3D12Device::m_DeviceWrappersLock;
 std::map<ID3D12Device *, WrappedID3D12Device *> WrappedID3D12Device::m_DeviceWrappers;
 
+namespace
+{
+RDResult OrderCaptureQueueChunks(rdcarray<Chunk *> &chunks, uint64_t version);
+}
+
 void WrappedID3D12Device::RemoveQueue(WrappedID3D12CommandQueue *queue)
 {
   m_Queues.removeOne(queue);
@@ -3313,14 +3318,29 @@ bool WrappedID3D12Device::EndFrameCapture(DeviceOwnedWindow devWnd)
     RDCDEBUG("Flushing %u chunks to file serialiser from context record",
              (uint32_t)recordlist.size());
 
-    float num = float(recordlist.size());
+    rdcarray<Chunk *> frameChunks;
+    frameChunks.reserve(recordlist.size());
+    for(const auto &record : recordlist)
+      frameChunks.push_back(record.second);
+
+    if(Process::GetEnvVariable("RENDERDOC_RE9_CAPTURE_QUEUE_DEPENDENCIES") == "1")
+    {
+      RDResult result = OrderCaptureQueueChunks(frameChunks, m_SectionVersion);
+      if(result != ResultCode::Succeeded)
+      {
+        RDCERR("Cannot order capture queue dependencies: %s", result.message.c_str());
+        m_CaptureFailure = true;
+      }
+    }
+
+    float num = float(frameChunks.size());
     float idx = 0.0f;
 
-    for(auto it = recordlist.begin(); it != recordlist.end(); ++it)
+    for(Chunk *chunk : frameChunks)
     {
       RenderDoc::Inst().SetProgress(CaptureProgress::SerialiseFrameContents, idx / num);
       idx += 1.0f;
-      it->second->Write(ser);
+      chunk->Write(ser);
     }
 
     RDCDEBUG("Done");
@@ -5476,6 +5496,35 @@ struct QueueReplayChunk
   uint64_t value = 0;
 };
 
+bool IsQueueReplayChunk(D3D12Chunk type)
+{
+  switch(type)
+  {
+    case D3D12Chunk::Queue_ExecuteCommandLists:
+    case D3D12Chunk::Queue_UpdateTileMappings:
+    case D3D12Chunk::Queue_CopyTileMappings:
+    case D3D12Chunk::Queue_BeginEvent:
+    case D3D12Chunk::Queue_EndEvent:
+    case D3D12Chunk::Queue_SetMarker:
+    case D3D12Chunk::Queue_Signal:
+    case D3D12Chunk::Queue_Wait: return true;
+    default: return false;
+  }
+}
+
+void ReadQueueReplayFields(ReadSerialiser &ser, QueueReplayChunk &chunk)
+{
+  if(!IsQueueReplayChunk(chunk.type))
+    return;
+
+  ser.Serialise("pQueue"_lit, chunk.queue);
+  if(chunk.type == D3D12Chunk::Queue_Signal || chunk.type == D3D12Chunk::Queue_Wait)
+  {
+    ser.Serialise("pFence"_lit, chunk.fence);
+    ser.Serialise("Value"_lit, chunk.value);
+  }
+}
+
 // Replay flattens queues and flushes instead of issuing GPU waits. A wait for a later CPU-side
 // signal must therefore defer this queue, not execute its consumers before the producer.
 bool GetQueueReplayOrder(const rdcarray<QueueReplayChunk> &chunks,
@@ -5541,6 +5590,48 @@ bool GetQueueReplayOrder(const rdcarray<QueueReplayChunk> &chunks,
   return order.size() == chunks.size();
 }
 
+RDResult OrderCaptureQueueChunks(rdcarray<Chunk *> &chunks, uint64_t version)
+{
+  rdcarray<QueueReplayChunk> operations;
+  operations.reserve(chunks.size());
+  for(Chunk *chunk : chunks)
+  {
+    QueueReplayChunk op;
+    op.type = chunk->GetChunkType<D3D12Chunk>();
+    if(IsQueueReplayChunk(op.type))
+    {
+      StreamReader reader(chunk->GetData(), chunk->GetLength());
+      ReadSerialiser ser(&reader, Ownership::Nothing);
+      ser.SetVersion(version);
+      ser.ReadChunk<D3D12Chunk>();
+      ReadQueueReplayFields(ser, op);
+      ser.EndChunk();
+      if(reader.IsErrored())
+        return reader.GetError();
+    }
+    operations.push_back(op);
+  }
+
+  rdcarray<size_t> order;
+  if(!GetQueueReplayOrder(operations, {}, order))
+    RETURN_ERROR_RESULT(ResultCode::APIReplayFailed,
+                        "Captured queue dependencies cannot be ordered without unresolved waits.");
+
+  rdcarray<Chunk *> ordered;
+  ordered.reserve(chunks.size());
+  size_t moved = 0;
+  for(size_t i = 0; i < order.size(); i++)
+  {
+    ordered.push_back(chunks[order[i]]);
+    if(order[i] != i)
+      moved++;
+  }
+  chunks.swap(ordered);
+  RDCLOG("RE9 capture queue dependencies: reordered %zu of %zu chunks before writing", moved,
+         chunks.size());
+  return ResultCode::Succeeded;
+}
+
 RDResult OrderReplayQueueChunks(StreamReader *&reader, D3D12ResourceManager *manager,
                                 uint64_t version)
 {
@@ -5554,30 +5645,10 @@ RDResult OrderReplayQueueChunks(StreamReader *&reader, D3D12ResourceManager *man
       QueueReplayChunk chunk;
       chunk.offset = reader->GetOffset();
       chunk.type = ser.ReadChunk<D3D12Chunk>();
-      switch(chunk.type)
-      {
-        case D3D12Chunk::Queue_ExecuteCommandLists:
-        case D3D12Chunk::Queue_UpdateTileMappings:
-        case D3D12Chunk::Queue_CopyTileMappings:
-        case D3D12Chunk::Queue_BeginEvent:
-        case D3D12Chunk::Queue_EndEvent:
-        case D3D12Chunk::Queue_SetMarker:
-        case D3D12Chunk::Queue_Signal:
-        case D3D12Chunk::Queue_Wait:
-        {
-          ser.Serialise("pQueue"_lit, chunk.queue);
-          if(chunk.type == D3D12Chunk::Queue_Signal || chunk.type == D3D12Chunk::Queue_Wait)
-          {
-            ser.Serialise("pFence"_lit, chunk.fence);
-            ser.Serialise("Value"_lit, chunk.value);
-            if(completed.find(chunk.fence) == completed.end() && manager->HasResource(chunk.fence))
-              completed[chunk.fence] =
-                  manager->GetResAs<ID3D12Fence>(chunk.fence)->GetCompletedValue();
-          }
-          break;
-        }
-        default: break;
-      }
+      ReadQueueReplayFields(ser, chunk);
+      if(chunk.fence != ResourceId() && completed.find(chunk.fence) == completed.end() &&
+         manager->HasResource(chunk.fence))
+        completed[chunk.fence] = manager->GetResAs<ID3D12Fence>(chunk.fence)->GetCompletedValue();
       ser.SkipCurrentChunk();
       ser.EndChunk();
       chunk.size = reader->GetOffset() - chunk.offset;

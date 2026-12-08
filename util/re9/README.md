@@ -5,7 +5,9 @@ These scripts are deliberately outside the standard test suite. They preserve a
 specific successful local diagnosis, not a general-purpose capture repair API.
 No proprietary game data is distributed.
 
-The Python helpers require the matching source-built RenderDoc Python module.
+Analysis helpers use the matching source-built RenderDoc Python module.
+The cold-Present and queue-probe compatibility verifiers also run with the
+unmodified official 1.47 module, as documented below.
 Run each in a **separate qrenderdoc worker process** with `--python`.
 They call `os._exit` after writing their reports; do not paste them into a viewer
 holding another capture or unsaved work.
@@ -21,6 +23,7 @@ $game = 'C:\path\to\game\re9.exe'
 $captures = 'C:\path\to\captures'
 $env:RENDERDOC_RE9_NATIVE_STREAMLINE = '1'
 $env:RENDERDOC_RE9_SUBMIT_GPU_UPLOAD_SNAPSHOT = '1'
+$env:RENDERDOC_RE9_CAPTURE_QUEUE_DEPENDENCIES = '1'
 $env:SteamAppId = '3764200'
 $env:SteamGameId = '3764200'
 try {
@@ -29,6 +32,7 @@ try {
 finally {
     Remove-Item Env:RENDERDOC_RE9_NATIVE_STREAMLINE
     Remove-Item Env:RENDERDOC_RE9_SUBMIT_GPU_UPLOAD_SNAPSHOT
+    Remove-Item Env:RENDERDOC_RE9_CAPTURE_QUEUE_DEPENDENCIES
     Remove-Item Env:SteamAppId
     Remove-Item Env:SteamGameId
 }
@@ -49,9 +53,15 @@ source version, identifiers 38920 through 38927 are successful target ports.
 
 ## Direct Replay
 
-Open the original RDC with the matching source-built `qrenderdoc`. Recorded
-forward queue waits are now resolved in the in-memory replay stream; there is
-no mandatory offline finalization step for the tested captures.
+With `RENDERDOC_RE9_CAPTURE_QUEUE_DEPENDENCIES=1`, the capture writer records
+queue operations in dependency order. The tested new RDC opens directly in
+unmodified official RenderDoc 1.47; no offline finalization is required.
+Capture injection still needs this modified build.
+
+Older CPU-ordered files still need either the matching source-built `qrenderdoc`
+(which resolves forward waits in memory) or a separate offline-ordered copy.
+Double-clicking an RDC uses Windows' registered viewer, which may be a different
+version from the build used on the command line.
 
 Run the targeted scheduler tests with:
 
@@ -65,7 +75,8 @@ versions, and CPU fence signals still apply; see the branch overview.
 
 ## Offline Fence-Dependency Experiment
 
-This is now an optional diagnostic control, not the normal opening workflow.
+This is an optional diagnostic control or conversion path for older raw files,
+not the normal workflow for new capture-side-ordered files.
 Create a **new, empty output directory**. Once the capture finishes writing:
 
 ```powershell
@@ -96,13 +107,26 @@ Check the limitations in the branch overview before interpreting a result.
 
 ## Replay And Export Images
 
-Create a separate output directory for verification:
+First verify the **first full Present replay**, without intermediate replays.
+Create a separate output directory for verification and use the actual official
+installation path:
 
 ```powershell
+$official = 'C:\Program Files\RenderDoc'
 $inputCapture = "$captures\grace_frameNUMBER.rdc"
 $env:RE9_VERIFY_INPUTS = ConvertTo-Json -Compress -InputObject @($inputCapture)
 $env:RE9_VERIFY_OUTPUT = "$captures\verification_run"
 $env:RE9_VERIFY_API_VALIDATION = '1'
+& "$official\qrenderdoc.exe" --python "$tools\verify_present.py"
+```
+
+`present_verification.json` records the loaded module version, success/failure,
+Present EID, and API-validation messages. The PNG is exported after a single
+full event selection. A successful file open alone is not enough.
+
+For additional stage diagnostics, use a separate source-build worker:
+
+```powershell
 & "$build\qrenderdoc.exe" --python "$tools\verify_capture.py"
 ```
 
@@ -120,6 +144,37 @@ Closing the game normally before replay is recommended when GPU memory is tight.
 
 For the originally validated frame, the final draw was EID3541 (`StretchBlt`) and
 Present was EID3549. Those numbers are not portable across captures.
+
+## Capture-Writer Queue Probe
+
+Build the small two-queue copy program from an x64 developer prompt:
+
+```bat
+cl /nologo /EHsc /std:c++17 /I renderdoc\api\app util\re9\queue_dependency_probe.cpp /Fe:util\re9\queue_dependency_probe.exe /Fo:util\re9\queue_dependency_probe.obj d3d12.lib dxgi.lib user32.lib
+```
+
+It submits a consumer before the producer, with a forward queue fence wait.
+Native execution must copy `0x22222222` in both runs. Capture with output ordering
+disabled and enabled:
+
+```powershell
+$probe = "$tools\queue_dependency_probe.exe"
+$env:RENDERDOC_RE9_CAPTURE_QUEUE_DEPENDENCIES = '0'
+& "$build\renderdoccmd.exe" capture --wait-for-exit --capture-file "$captures\queue_before" $probe
+$env:RENDERDOC_RE9_CAPTURE_QUEUE_DEPENDENCIES = '1'
+& "$build\renderdoccmd.exe" capture --wait-for-exit --capture-file "$captures\queue_after" $probe
+$env:RE9_QUEUE_PROBE_CASES = ConvertTo-Json -Compress -InputObject @(
+    @{file="$captures\queue_before_capture.rdc"; expected=0x11111111},
+    @{file="$captures\queue_after_capture.rdc"; expected=0x22222222}
+)
+$env:RE9_VERIFY_OUTPUT = "$captures\queue_probe_verification"
+& "$official\qrenderdoc.exe" --python "$tools\verify_queue_probe.py"
+```
+
+Create the verification directory first. The negative control deliberately
+expects stale data from the old-order file; the positive case must match the
+native value in all 64 words. This tests actual capture output using the
+unmodified official replayer, not the custom replay scheduler.
 
 ## Standalone Nested-Map Probe
 
